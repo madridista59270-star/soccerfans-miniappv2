@@ -1,5 +1,6 @@
 "use client";
 
+import Orders from "./Orders";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 const FALLBACK_PRODUCTS = [
@@ -45,6 +46,7 @@ function applyPricingRules(product){
     return product;
   }
 
+  if(product.version && product.price) return {...product,versions:{[product.version]:product.price}};
   const type=getProductType(product.name);
   if(type==="Short")  return {...product, versions:{Short:20}};
   if(type==="Enfant") return {...product, versions:{Enfant:30}};
@@ -191,6 +193,11 @@ export default function Home(){
   const [screen,setScreen]=useState("shop");
   const [cartOpen,setCartOpen]=useState(false);
   const [promo,setPromo]=useState("");
+  const [hydrated,setHydrated]=useState(false);
+  const [sending,setSending]=useState(false);
+  const [orderNotice,setOrderNotice]=useState("");
+  const [lastOrder,setLastOrder]=useState(null);
+  const [sort,setSort]=useState("default");
   const [products,setProducts]=useState(()=>FALLBACK_PRODUCTS.map(applyPricingRules));
   const [activeLeague,setActiveLeague]=useState("");
   const [selectedNation,setSelectedNation]=useState("");
@@ -216,7 +223,9 @@ export default function Home(){
     try{
       setCart(JSON.parse(localStorage.getItem("sf_cart_pro")||"[]"));
       setFavs(JSON.parse(localStorage.getItem("sf_favs")||"[]"));
+      setLastOrder(JSON.parse(localStorage.getItem("sf_last_order")||"null"));
     }catch{}
+    setHydrated(true);
   },[]);
 
   useEffect(()=>{
@@ -235,8 +244,8 @@ export default function Home(){
     return ()=>{cancelled=true};
   },[]);
 
-  useEffect(()=>{localStorage.setItem("sf_cart_pro",JSON.stringify(cart))},[cart]);
-  useEffect(()=>{localStorage.setItem("sf_favs",JSON.stringify(favs))},[favs]);
+  useEffect(()=>{if(hydrated)try{localStorage.setItem("sf_cart_pro",JSON.stringify(cart))}catch{}},[cart,hydrated]);
+  useEffect(()=>{if(hydrated)try{localStorage.setItem("sf_favs",JSON.stringify(favs))}catch{}},[favs,hydrated]);
 
 
   useEffect(()=>{
@@ -326,7 +335,17 @@ export default function Home(){
     return ()=>clearInterval(id);
   },[]);
 
+  const [variant,setVariant]=useState("");
+  useEffect(()=>{
+    const back=tg?.BackButton;
+    if(!back||!tg.isVersionAtLeast?.("6.1"))return;
+    const go=()=>{if(cartOpen)setCartOpen(false);else if(selected)setSelected(null);else setScreen("shop")};
+    if(cartOpen||selected||screen!=="shop")back.show();else back.hide();
+    back.onClick(go);
+    return ()=>back.offClick(go);
+  },[tg,cartOpen,selected,screen]);
   const filtered=useMemo(()=>products.filter(p=>{
+    if(variant&&!p.versions?.[variant])return false;
     // Mode "club ouvert" : tous les maillots du club
     // (Clubs + Rétro + Enfant), sans les shorts.
     if(selectedClub){
@@ -361,16 +380,20 @@ export default function Home(){
       cat==="Tous" ||
       p.cat===cat ||
       (cat==="Enfant" && !!p.versions?.Enfant);
-    const q=query.toLowerCase().trim();
+    const q=normalizeLogoKey(query);
     const hay=(`${p.name||""} ${p.team||""} ${p.nation||""} ${p.club||""} ${p.league||""} ${p.cat||""}`).toLowerCase();
-    const okQ=!q||hay.includes(q);
+    const okQ=!q||q.split(" ").every(word=>normalizeLogoKey(hay+" "+(p.season||"")+" "+(p.source_title||"")).includes(word));
     const keys=activeLeague ? (LEAGUES[activeLeague]||[]) : [];
     const okLeague=!activeLeague||keys.some(k=>hay.includes(k));
     return okCat&&okQ&&okLeague;
-  }),[cat,query,products,activeLeague,selectedNation,selectedClub]);
+  }),[variant,cat,query,products,activeLeague,selectedNation,selectedClub]);
 
-  // En mode pays/club : tous les maillots sont affichés directement.
-  const displayedProducts=(selectedNation||selectedClub) ? filtered : filtered.slice(0,visibleCount);
+
+  const sortedProducts=useMemo(()=>{
+    const min=p=>p.versions?.[variant]??Math.min(...Object.values(p.versions||{Fan:p.price||35}).filter(v=>typeof v==="number"));
+    return sort==="default" ? filtered : [...filtered].sort((a,b)=>sort==="asc"?min(a)-min(b):sort==="desc"?min(b)-min(a):String(a.name).localeCompare(String(b.name),"fr"));
+  },[filtered,sort,variant]);
+  const displayedProducts=sortedProducts.slice(0,visibleCount);
 
   useEffect(()=>{ setVisibleCount(24); },[cat,query,activeLeague,selectedNation,selectedClub]);
 
@@ -437,6 +460,7 @@ export default function Home(){
     setTimeout(()=>document.getElementById("championship-zone")?.scrollIntoView({behavior:"smooth",block:"center"}),60);
   }
 
+  const quantity=cart.reduce((n,x)=>n+x.qty,0);
   const subtotal=cart.reduce((s,x)=>s+x.price*x.qty,0);
   const discount=promo.trim().toUpperCase()==="WELCOME10"?subtotal*.10:0;
   const shipping=subtotal===0?0:(subtotal>=100?0:5.90);
@@ -452,7 +476,7 @@ export default function Home(){
 
   function openProduct(p){
     const fixed=applyPricingRules(p);
-    const initialVersion=preferredVersion(fixed);
+    const initialVersion=variant&&fixed.versions?.[variant]?variant:preferredVersion(fixed);
 
     setSelected(fixed);
     setGalleryIndex(0);
@@ -471,7 +495,8 @@ export default function Home(){
 
   function add(){
     const fixed=applyPricingRules(selected);
-    const price=(fixed.versions?.[version]??35)+(printing.trim()?3:0);
+    if(sending)return;
+    const price=(fixed.versions?.[version]??35)+(printing.trim()&&printing.trim()!=="Aucun"?3:0);
     const versionGallery=getProductImages(fixed,version);
     const cartImage=versionGallery[0]||fixed.image||"";
 
@@ -491,13 +516,24 @@ export default function Home(){
     setSelected(null);
     try{tg?.HapticFeedback?.notificationOccurred("success")}catch{}
   }
-  function checkout(){
-    if(!cart.length)return;
-    const payload={action:"checkout",customer:user?{id:user.id,first_name:user.first_name,username:user.username}:null,items:cart,subtotal,discount,shipping,total};
-    // For production, send to your HTTPS backend and validate Telegram initData server-side.
-    // Keyboard-button Mini Apps can also use tg.sendData().
-    if(tg?.sendData) tg.sendData(JSON.stringify(payload).slice(0,4000));
-    else alert("Mode démonstration : commande prête.");
+  async function checkout(){
+    if(!cart.length||sending)return;
+    setOrderNotice("");
+    const initData=window.Telegram?.WebApp?.initData;
+    if(!initData){setOrderNotice("Ouvre SoccerFans dans Telegram pour commander.");return;}
+    setSending(true);
+    try{
+      const fingerprint=JSON.stringify([user?.id,cart,promo]);
+      const previous=JSON.parse(localStorage.getItem("sf_attempt")||"null");
+      const request=previous?.fingerprint===fingerprint?previous.request:crypto.randomUUID();
+      localStorage.setItem("sf_attempt",JSON.stringify({fingerprint,request}));
+      const response=await fetch("/api/orders",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"create",total:Math.round(total*100),request,initData,items:cart.map(({id,version,size,printing,qty})=>({id,version,size,printing,qty})),promo})});
+      const data=await response.json();
+      if(!response.ok)throw Error(data.error||"Demande non transmise.");
+      const order={reference:data.reference,total:data.total,status:"En attente de validation"};
+      setLastOrder(order);try{localStorage.removeItem("sf_attempt");localStorage.setItem("sf_last_order",JSON.stringify(order))}catch{}
+      setCart([]);setPromo("");setCartOpen(false);setScreen("account");
+    }catch(err){setOrderNotice(err.message||"Erreur de transmission.");}finally{setSending(false);}
   }
 
 
@@ -851,10 +887,10 @@ export default function Home(){
       </section>
 
       <section className="sfTrustGrid" aria-label="Nos garanties">
-        <div className="sfTrustCard"><span>🚚</span><strong>7 à 14 jours</strong><small>Livraison suivie</small></div>
-        <div className="sfTrustCard"><span>🔒</span><strong>Sécurisé</strong><small>Paiement</small></div>
-        <div className="sfTrustCard"><span>🎽</span><strong>Personnalisé</strong><small>Flocage</small></div>
-        <div className="sfTrustCard"><span>💬</span><strong>7j/7</strong><small>Support</small></div>
+        <div className="sfTrustCard"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 5h12v12H7M3 17H2V5m12 4h4l4 5v3h-2m-5 0h-1M7 18a2 2 0 1 1-4 0 2 2 0 1 1 4 0m13 0a2 2 0 1 1-4 0 2 2 0 1 1 4 0"/></svg><strong>7 à 14 jours</strong><small>Livraison suivie</small></div>
+        <div className="sfTrustCard"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></svg><strong>Sécurisé</strong><small>Paiement</small></div>
+        <div className="sfTrustCard"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 3 2 6l2 5 3-1v11h10V10l3 1 2-5-6-3a4 4 0 0 1-8 0Z"/></svg><strong>Personnalisé</strong><small>Flocage</small></div>
+        <div className="sfTrustCard"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v13H9l-6 4ZM7 9h10M7 12h6"/></svg><strong>7j/7</strong><small>Support</small></div>
       </section>
 
       <div className="promoRow">
@@ -868,7 +904,12 @@ export default function Home(){
         <div className="searchBar">
           <span className="searchIcon">⌕</span>
           <input value={query} onChange={e=>{setSelectedNation("");setSelectedClub("");setSelectedChampionship("");setQuery(e.target.value);setActiveLeague("");}} placeholder="Rechercher un club, un pays, un maillot..."/>
-          <button className="filterBtn" type="button" aria-label="Filtres">☰</button>
+          {query&&<button aria-label="Effacer" onClick={()=>setQuery("")}>×</button>}
+        </div>
+        <div className="sfTools">
+          <select className="sfSort" aria-label="Version" value={variant} onChange={e=>setVariant(e.target.value)}><option value="">Toutes versions</option>{["Fan","Player","Enfant","Rétro","Short"].map(v=><option key={v}>{v}</option>)}</select>
+          <select className="sfSort" aria-label="Trier le catalogue" value={sort} onChange={e=>setSort(e.target.value)}><option value="default">Pertinence</option><option value="asc">Prix croissant</option><option value="desc">Prix décroissant</option><option value="name">Nom A–Z</option></select>
+          <button onClick={()=>{setVariant("");setQuery("");setActiveLeague("");setSelectedNation("");setSelectedClub("");setSelectedChampionship("");setCat("Tous");setSort("default")}}>Réinitialiser</button>
         </div>
       </div>
 
@@ -876,7 +917,7 @@ export default function Home(){
         {["Tous","Clubs","Nations","Rétro","Enfant"].map(x=><button key={x} className={"chip "+(!selectedNation&&!selectedClub&&cat===x?"on":"")} onClick={()=>{setSelectedNation("");setSelectedClub("");setSelectedChampionship("");setCat(x);setActiveLeague("");setQuery("");}}>{x}</button>)}
       </div>
 
-      <section className="sfExactUniverse" aria-label="Nations et championnats">
+      <section hidden={!!query||!!variant} className="sfExactUniverse" aria-label="Nations et championnats">
         <div className="sfExactHeading">
           <span className="sfExactLine"></span>
           <h2><span>🌍</span> NATIONS <em>2026</em> <small className="sfNationCount">{nationShowcase.length}</small></h2>
@@ -1057,19 +1098,20 @@ export default function Home(){
           </div>
           <span>{filtered.length} produits</span>
         </div>
+        {!filtered.length&&<p className="empty">Aucun maillot trouvé. Essaie un autre nom ou réinitialise les filtres.</p>}
         <div className="grid premiumGrid">
           {displayedProducts.map((p,index)=>{
             const versionKeys=Object.keys(p.versions||{Fan:35});
-            const minPrice=Math.min(...Object.values(p.versions||{Fan:35}).filter(v=>typeof v==="number"));
-            const flag = p.hot ? 'TOP' : (index % 2 ? 'NOUVEAU' : 'TOP');
+            const minPrice=p.versions?.[variant]??Math.min(...Object.values(p.versions||{Fan:35}).filter(v=>typeof v==="number"));
+            const flag = p.hot ? 'TOP' : '';
             const versionLabel=versionKeys.join(" • ");
             return <article className="card premiumCard" key={p.id}>
-              <span className={"badge premiumBadge "+(flag==='NOUVEAU'?'alt':'')}>{flag}</span>
+              {flag&&<span className="badge premiumBadge">{flag}</span>}
               <button className="heart premiumHeart" onClick={()=>setFavs(f=>f.includes(p.id)?f.filter(id=>id!==p.id):[...f,p.id])}>{favs.includes(p.id)?"♥":"♡"}</button>
               <div className={"card-img premiumVisual cat-"+(p.cat||"Clubs").toLowerCase()} onClick={()=>openProduct(p)}>
                 <div className="productGlow"></div>
                 {p.image
-                  ? <img src={p.image} alt={p.name} className="productPhoto"/>
+                  ? <img src={p.image} alt={p.name} loading="lazy" decoding="async" className="productPhoto"/>
                   : <div className="productJersey">{p.emoji}</div>
                 }
                 <div className="productMark">{(p.team||"SF").slice(0,2).toUpperCase()}</div>
@@ -1078,7 +1120,7 @@ export default function Home(){
                 <div className="card-title">{p.name}</div>
                 <div className="meta premiumVersionList">{versionLabel}</div>
                 <div className="price">
-                  {versionKeys.length>1&&<small className="priceFrom">Dès </small>}
+                  {!variant&&versionKeys.length>1&&<small className="priceFrom">Dès </small>}
                   {fmt(minPrice)}
                 </div>
               </div>
@@ -1086,7 +1128,7 @@ export default function Home(){
           })}
         </div>
 
-        {!selectedNation && !selectedClub && visibleCount<filtered.length&&
+        {visibleCount<filtered.length&&
           <button className="loadMoreBtn" onClick={()=>setVisibleCount(v=>v+24)}>
             VOIR 24 PRODUITS DE PLUS <span>↓</span>
           </button>
@@ -1117,8 +1159,9 @@ export default function Home(){
         <strong>{user?`${user.first_name||""} ${user.last_name||""}`.trim():"Client Soccer Fans"}</strong>
         <p className="muted">{user?.username?`@${user.username}`:"Ouvre la boutique depuis Telegram pour activer ton profil automatiquement."}</p>
         <div className="sumline"><span>Favoris</span><b>{favs.length}</b></div>
-        <div className="sumline"><span>Articles au panier</span><b>{cart.length}</b></div>
-        <p className="tiny">En production, l'identité Telegram doit être vérifiée côté serveur avec initData avant de créer une session client.</p>
+        <div className="sumline"><span>Articles au panier</span><b>{quantity}</b></div>
+        <p className="tiny">Paiement après validation par le vendeur, via un lien PayPal commercial envoyé séparément.</p>
+        {tg?.initData?<Orders/>:lastOrder&&<p>Dernière référence sur cet appareil · {lastOrder.reference}</p>}
       </div>
     </section>
   }
@@ -1126,7 +1169,7 @@ export default function Home(){
   const selectedGallery=getProductImages(selected,version);
 
   const selectedPrice=selected
-    ? (selected.versions?.[version] ?? selected.price ?? 35) + (printing.trim()?3:0)
+    ? (selected.versions?.[version] ?? selected.price ?? 35) + (printing.trim()&&printing.trim()!=="Aucun"?3:0)
     : 0;
 
   const selectedBasePrice=selected
@@ -4167,13 +4210,13 @@ export default function Home(){
         <img src="/logo.png" alt="Soccer Fans" className="brandLogo"/>
         <div>
           <b>SOCCER FANS</b>
-          <small>{user?.first_name?`Bonjour ${user.first_name}`:"Telegram Store"}</small>
+          <small>{user?.first_name?`Bonjour ${user.first_name}`:"V3 • ULTIMATE PREMIUM"}</small>
         </div>
       </div>
       <button
         className="cartTopButton"
         onClick={()=>setCartOpen(true)}
-        aria-label={`Ouvrir le panier${cart.length ? `, ${cart.length} article${cart.length>1?"s":""}` : ""}`}
+        aria-label={`Ouvrir le panier${cart.length ? `, ${quantity} article${quantity>1?"s":""}` : ""}`}
       >
         <span className="cartTopIcon" aria-hidden="true">
           <svg viewBox="0 0 24 24" fill="none">
@@ -4183,18 +4226,18 @@ export default function Home(){
               stroke="currentColor" strokeWidth="2.8" strokeLinecap="round"/>
           </svg>
         </span>
-        {cart.length>0 && <span className="cartTopBadge">{cart.length}</span>}
+        {cart.length>0 && <span className="cartTopBadge">{quantity}</span>}
       </button>
     </header>
 
-    {screen==="shop"&&<Shop/>}
-    {screen==="fav"&&<Favorites/>}
-    {screen==="account"&&<Account/>}
+    {screen==="shop"&&Shop()}
+    {screen==="fav"&&Favorites()}
+    {screen==="account"&&Account()}
 
     <nav className="bottom">
       <button className={"nav "+(screen==="shop"?"on":"")} onClick={()=>setScreen("shop")}><b>⌂</b>Boutique</button>
       <button className={"nav "+(screen==="fav"?"on":"")} onClick={()=>setScreen("fav")}><b>♡</b>Favoris</button>
-      <button className="nav" onClick={()=>setCartOpen(true)}><b>🛒</b>Panier</button>
+      <button className="nav" onClick={()=>setCartOpen(true)}><b>🛒</b>Panier {quantity||""}</button>
       <button className={"nav "+(screen==="account"?"on":"")} onClick={()=>setScreen("account")}><b>◉</b>Compte</button>
     </nav>
 
@@ -4419,19 +4462,22 @@ export default function Home(){
         {!cart.length?<div className="empty">Ton panier est vide.</div>:cart.map((x,i)=><div className="cartrow" key={x.key}>
           <div className="thumb">{x.image?<img src={x.image} alt={x.name}/>:x.emoji}</div>
           <div><b>{x.name}</b><div className="tiny">{x.version} • {x.size} • Flocage : {x.printing}</div></div>
-          <div style={{textAlign:"right"}}><b>{fmt(x.price)}</b><br/><button className="remove" onClick={()=>setCart(c=>c.filter((_,n)=>n!==i))}>Supprimer</button></div>
+          <div style={{textAlign:"right"}}><b>{fmt(x.price*x.qty)}</b><div className="sfQuantity"><button disabled={sending||x.qty<=1} aria-label="Diminuer" onClick={()=>setCart(c=>c.map((v,n)=>n===i?{...v,qty:v.qty-1}:v))}>−</button><span>{x.qty}</span><button disabled={sending||x.qty>=10} aria-label="Augmenter" onClick={()=>setCart(c=>c.map((v,n)=>n===i?{...v,qty:v.qty+1}:v))}>+</button></div><button disabled={sending} className="remove" onClick={()=>setCart(c=>c.filter((_,n)=>n!==i))}>Supprimer</button></div>
         </div>)}
 
         {!!cart.length&&<>
+          <div className="sfShipping">{shipping?"Encore "+fmt(100-subtotal)+" pour la livraison offerte":"Livraison offerte"}<progress max="100" value={Math.min(100,subtotal)}/></div>
           <div className="label">Code promo</div>
-          <input className="input" value={promo} onChange={e=>setPromo(e.target.value)} placeholder="WELCOME10"/>
+          <input className="input" disabled={sending} value={promo} onChange={e=>setPromo(e.target.value)} placeholder="WELCOME10"/>
           <div className="summary">
             <div className="sumline"><span>Sous-total</span><b>{fmt(subtotal)}</b></div>
             {discount>0&&<div className="sumline"><span>Réduction</span><b>-{fmt(discount)}</b></div>}
             <div className="sumline"><span>Livraison</span><b>{shipping?fmt(shipping):"Offerte"}</b></div>
             <div className="sumline total"><span>Total</span><b>{fmt(total)}</b></div>
           </div>
-          <button className="btn primary" style={{width:"100%",marginTop:14}} onClick={checkout}>Commander • {fmt(total)}</button>
+          <div className="sfOrderInfo"><b>Paiement PayPal après validation</b><p>Envoie ta demande sans payer. Le vendeur vérifie la disponibilité et te transmet ensuite un lien de paiement commercial.</p></div>
+          {orderNotice&&<p role="alert" className="sfOrderError">{orderNotice}</p>}
+          <button className="btn primary" disabled={sending} style={{width:"100%",marginTop:14}} onClick={checkout}>{sending?"Transmission…":`Envoyer ma demande • ${fmt(total)}`}</button>
         </>}
       </div>
     </div>}
