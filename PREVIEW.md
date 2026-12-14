@@ -1,7 +1,7 @@
 # SoccerFans V3 Ultimate Premium
 
 Branche soccerfans-v3-preview uniquement. Node 24, npm ci, npm run build, npm start.
-Le catalogue et les photos restent ceux de main. Aucune commande possible en environnement Vercel production.
+Le catalogue et les photos restent ceux de main. En production, configurer les quatre variables séparément avec une base dédiée et un bot réel. Les commandes utilisent le schéma sf_live. Sans configuration, le service reste désactivé.
 
 ## Configuration privée
 

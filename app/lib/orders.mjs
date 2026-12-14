@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { telegramUser } from "./auth.mjs";
 import { quote } from "./order-pricing.mjs";
 let connection;
+const schema = process.env.VERCEL_ENV === "production" ? "sf_live" : "sf_preview";
 async function database() {
   const sql = postgres(process.env.V3_DATABASE_URL, {
     prepare: false,
@@ -13,8 +14,8 @@ async function database() {
   });
   await sql.begin(async (tx) => {
     await tx`select pg_advisory_xact_lock(381765)`;
-    await tx`create schema if not exists sf_preview`;
-    await tx`create table if not exists sf_preview.orders(
+    await tx`create schema if not exists ${tx(schema)}`;
+    await tx`create table if not exists ${tx(schema)}.orders(
 ref text primary key, buyer text not null, username text, request uuid not null,
 created timestamptz default now(), details jsonb not null, status text default 'pending',
 paypal text, tracking text, notified boolean default false, history jsonb default '[]',
@@ -77,7 +78,7 @@ async function notify(sql, row, send) {
       },
     );
     if (result.ok && (await result.json()).ok)
-      await sql`update sf_preview.orders set notified=true where ref=${ref} and status=${status}`;
+      await sql`update ${sql(schema)}.orders set notified=true where ref=${ref} and status=${status}`;
   } catch {
     /* Le vendeur peut relancer depuis le tableau de bord. */
   }
@@ -89,8 +90,7 @@ export async function handle(req, catalog, send = fetch) {
     !V3_DATABASE_URL ||
     !V3_ADMIN_IDS ||
     !V3_BOT_TOKEN ||
-    !V3_ADMIN_CHAT_ID ||
-    process.env.VERCEL_ENV === "production"
+    !V3_ADMIN_CHAT_ID
   )
     return fail("Commandes désactivées sur cet environnement.", 503);
   if (!req.headers.get("content-type")?.startsWith("application/json"))
@@ -121,12 +121,12 @@ export async function handle(req, catalog, send = fetch) {
       return reply({
         admin,
         orders:
-          await sql`select ref,created,status,details,paypal,tracking from sf_preview.orders where buyer=${buyer} order by created desc`,
+          await sql`select ref,created,status,details,paypal,tracking from ${sql(schema)}.orders where buyer=${buyer} order by created desc`,
       });
     if (action === "admin")
       return reply({
         orders:
-          await sql`select * from sf_preview.orders order by created desc`,
+          await sql`select * from ${sql(schema)}.orders order by created desc`,
       });
     if (action === "create") {
       if (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(request))
@@ -142,13 +142,13 @@ export async function handle(req, catalog, send = fetch) {
       const order = await sql.begin(async (tx) => {
         await tx`select pg_advisory_xact_lock(hashtext(${buyer}))`;
         const [existing] =
-          await tx`select * from sf_preview.orders where buyer=${buyer} and request=${request}`;
+          await tx`select * from ${sql(schema)}.orders where buyer=${buyer} and request=${request}`;
         if (existing) return { existing };
         const [count] =
-          await tx`select count(*) as n from sf_preview.orders where buyer=${buyer} and created>now()-interval '10 minutes'`;
+          await tx`select count(*) as n from ${sql(schema)}.orders where buyer=${buyer} and created>now()-interval '10 minutes'`;
         if (+count.n >= 5) return {};
         const [row] =
-          await tx`insert into sf_preview.orders(ref,buyer,username,request,details) values(${"SF-" + randomUUID().slice(0, 13).toUpperCase()},${buyer},${user.username || null},${request},${tx.json(details)}) returning *`;
+          await tx`insert into ${sql(schema)}.orders(ref,buyer,username,request,details) values(${"SF-" + randomUUID().slice(0, 13).toUpperCase()},${buyer},${user.username || null},${request},${tx.json(details)}) returning *`;
         return { row };
       });
       const row = order.row || order.existing;
@@ -160,7 +160,7 @@ export async function handle(req, catalog, send = fetch) {
       return fail("Action invalide");
     if (action === "retry") {
       const [row] =
-        await sql`select * from sf_preview.orders where ref=${ref} and status=${status} and not notified`;
+        await sql`select * from ${sql(schema)}.orders where ref=${ref} and status=${status} and not notified`;
       if (!row) return fail("Actualise les commandes.", 409);
       await notify(sql, row, send);
       return reply({ ok: true });
@@ -178,7 +178,7 @@ export async function handle(req, catalog, send = fetch) {
     if (status === "shipped" && !/^[\p{L}0-9 ._-]{4,90}$/u.test(tracking))
       return fail("Indique le transporteur et le numéro de suivi.");
     const [row] =
-      await sql`update sf_preview.orders set status=${status},notified=false,
+      await sql`update ${sql(schema)}.orders set status=${status},notified=false,
 paypal=case when ${status}::text='rejected' then null else coalesce(${paypal},paypal) end,
 tracking=coalesce(${tracking},tracking),history=history||${sql.json([{ by: buyer, status, at: new Date().toISOString() }])}
 where ref=${ref} and status=any(${from}::text[]) returning *`;
