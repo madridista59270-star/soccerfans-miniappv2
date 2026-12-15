@@ -1,0 +1,62 @@
+name: SoccerFans - Revue recto verso
+on:
+  push:
+    branches: [photos-recto-verso]
+    paths:
+      - 'organiser_recto_verso.py'
+      - '.github/workflows/revue-photos.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            public/products
+            public/products.json
+            organiser_recto_verso.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Syntaxe
+        run: python -m py_compile organiser_recto_verso.py
+      - name: Dependances CPU
+        run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'transformers>=4.50,<5' pillow
+      - name: Propositions IA
+        run: python organiser_recto_verso.py scan --ia
+      - name: Preparer les miniatures de validation
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from PIL import Image, ImageOps
+          import shutil
+          import organiser_recto_verso as o
+          root=Path("revue")
+          root.mkdir(exist_ok=True)
+          shutil.copy2(o.REPORT,root/o.REPORT.name)
+          paths={p for g in o.groups(o.load()) for p in g["paths"]}
+          for p in paths:
+              src=o.PUBLIC/p.lstrip("/")
+              dst=root/"public"/p.lstrip("/")
+              dst.parent.mkdir(parents=True,exist_ok=True)
+              try:
+                  with Image.open(src) as im:
+                      im=ImageOps.exif_transpose(im).convert("RGB")
+                      im.thumbnail((300,300))
+                      im.save(dst)
+              except (OSError,ValueError):
+                  print("Image illisible:",p)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: revue-photos-soccerfans
+          path: revue/
+          retention-days: 1
