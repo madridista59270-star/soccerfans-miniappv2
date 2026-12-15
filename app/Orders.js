@@ -25,6 +25,51 @@ async function post(data) {
   if (!response.ok) throw Error(result.error);
   return result;
 }
+function SupplierCatalogue() {
+  const [open,setOpen]=useState(false),[query,setQuery]=useState(""),[group,setGroup]=useState(""),[data,setData]=useState(null),[busy,setBusy]=useState(false),[error,setError]=useState("");
+  async function load(page=0,q=query,g=group){
+    setBusy(true);setError("");
+    try {
+      const response=await fetch("/api/supplier-catalogue",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({initData:window.Telegram.WebApp.initData,q,group:g,page})});
+      const result=await response.json();
+      if(!response.ok)throw Error(result.error||"Catalogue indisponible");
+      setData(result);
+    } catch(e){setError(e.message);setData(null);} finally{setBusy(false);}
+  }
+  return <section className="sfOrderInfo">
+    <h3>Catalogue fournisseur · Prévisualisation</h3>
+    <p>Références privées en attente de vérification. Non disponibles à la vente.</p>
+    <button disabled={busy} onClick={()=>{if(open)setOpen(false);else{setOpen(true);load();}}}>{open?"Fermer le catalogue":"Consulter le catalogue"}</button>
+    {open&&<>
+      <form onSubmit={e=>{e.preventDefault();load(0);}}>
+        <label>Rechercher un club, une saison ou une version
+          <input value={query} maxLength={100} onChange={e=>setQuery(e.target.value)} placeholder="Real Madrid, 2026/27…"/>
+        </label>
+        <label>Championnat / groupe
+          <select value={group} onChange={e=>{setGroup(e.target.value);load(0,query,e.target.value);}} disabled={busy}>
+            <option value="">Tous les groupes</option>
+            {(data?.groups||[]).filter(g=>g.name).map(g=><option key={g.name} value={g.name}>{g.name} ({g.count})</option>)}
+          </select>
+        </label>
+        <button disabled={busy}>Rechercher</button>
+      </form>
+      {busy&&<p>Chargement…</p>}
+      {error&&<p role="alert">{error}</p>}
+      {data&&<>
+        <p><strong>{data.total.toLocaleString("fr-FR")} références</strong> · Page {data.page+1} / {Math.max(1,Math.ceil(data.total/data.pageSize))}</p>
+        {data.items.map(p=><article className="sfOrderInfo" key={p.id}>
+          <strong>{p.title}</strong>
+          <p>{[p.team,p.championship,p.season,p.kit,p.version].filter(Boolean).join(" · ")}</p>
+          <p>{p.proposed_price==null?"Tarif à définir":Number(p.proposed_price).toLocaleString("fr-FR",{style:"currency",currency:"EUR"})+" (indicatif)"}</p>
+          <small>{p.id} · Non publié</small>
+        </article>)}
+        <button disabled={busy||data.page===0} onClick={()=>load(data.page-1)}>Précédent</button>
+        <button disabled={busy||(data.page+1)*data.pageSize>=data.total} onClick={()=>load(data.page+1)}>Suivant</button>
+      </>}
+    </>}
+  </section>;
+}
+
 export default function Orders() {
   const [admin, setAdmin] = useState(false),
     [manage, setManage] = useState(false),
@@ -73,6 +118,7 @@ export default function Orders() {
       )}
       {manage && (
         <>
+          <SupplierCatalogue/>
           <div className="metrics">
             <div>
               Encaissé<b>{money(revenue)}</b>
